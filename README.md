@@ -1,5 +1,9 @@
 # Muse-Chat-MCP
 
+This fork of [duclm1x1/Muse-Chat-MCP](https://github.com/duclm1x1/Muse-Chat-MCP)
+adds [video approval and recovery](#automatic-video-delivery-over-mcp) for stdio MCP
+clients and an optional [Codex installer](#codex).
+
 **Use Meta Muse — the [muse.ai](https://muse.ai) "Hatch" agent — from any MCP client or any OpenAI-compatible client, with your own account and quota.**
 
 Muse has no public API: its chat is an **encrypted WebSocket** (`wss://hatch.metaaivm.com/v1/noise`, an X25519 + HKDF + AES‑GCM + Ed25519 *Noise* transport). So instead of re‑implementing the protocol, this project **drives your real, logged‑in Chrome** with Playwright: the app performs all the crypto itself, and we type into the composer and read the rendered reply.
@@ -37,7 +41,7 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 
 ## Requirements
 
-- **Node.js ≥ 18** (tested on v24).
+- **Node.js 22 or newer** with npm.
 - **Google Chrome** (or Edge) installed.
 - A **Meta account** with access to Muse.
 - Windows / macOS / Linux (paths in the examples are Windows; adjust for your OS).
@@ -47,24 +51,53 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 ## Install
 
 ```bash
-git clone https://github.com/duclm1x1/Muse-Chat-MCP.git
+git clone https://github.com/xmiao76/Muse-Chat-MCP.git
 cd Muse-Chat-MCP
-npm install
+npm ci
 ```
 
-`npm install` only pulls `playwright-core` (a library) — it does **not** download a browser.
+The connector uses your installed browser. Keep the checkout in a permanent
+location. To update it later, run `git pull --ff-only` and `npm ci`, then restart
+your MCP host.
 
 ## First run (log in once)
 
-```bash
-npm run selftest          # launches Chrome, prints login/browser state, then closes
-```
+Configure your MCP host below, then ask it to call `muse_login`. Sign in to
+Muse in the browser window it opens. Call `muse_status` and check for
+`loggedIn: true` and `composerReady: true`. Before the first launch,
+`browserRunning: false` is normal. Each machine needs its own sign-in.
 
-A Chrome window opens to `https://muse.ai`. Sign in with your Meta account. The session is stored in a dedicated profile (`.muse-profile/`, git-ignored) and reused afterwards. When `muse_status` reports `"loggedIn": true`, you're ready.
+Keep browser profiles, chat history, diagnostic HTML and media links private.
+Only send attachments you intend to share with Muse.
 
 ---
 
 ## Use it as an MCP server
+
+For any stdio MCP host, use Node as the command and the absolute path to
+`muse-server.mjs` as its argument. Set `MUSE_SHIM_PORT=0` for MCP alone.
+For Edge, set `MUSE_CHANNEL=msedge`. The HTTP shim and CLI are optional.
+
+### Codex
+
+After `npm ci`, choose one command per machine.
+
+| Browser | Command |
+| --- | --- |
+| Google Chrome | `npm run setup` |
+| Microsoft Edge | `npm run setup:edge` |
+
+Restart Codex and call `muse_login` in a new chat. The installer adds a
+user-level `[mcp_servers.muse]` entry to `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`) so you can use it across projects. It sets a
+960-second timeout, disables the local HTTP shim and keeps browser profiles
+in `~/.codex-muse-connector/chrome` or `~/.codex-muse-connector/msedge`.
+
+An existing registration stays unchanged. Run `codex mcp get muse` to check it.
+If you move the checkout or change Node or browsers, preview the new settings
+with `node setup-codex.mjs --print` or `node setup-codex.mjs --edge --print`
+and update the existing entry and its environment section. To unregister it,
+run `codex mcp remove muse`. The browser profile stays on disk.
 
 ### opencode
 

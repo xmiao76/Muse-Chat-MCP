@@ -5,11 +5,10 @@ Thanks for helping! This project automates a real browser, so a few invariants m
 ## Dev setup
 
 ```bash
-git clone https://github.com/duclm1x1/Muse-Chat-MCP.git
+git clone https://github.com/xmiao76/Muse-Chat-MCP.git
 cd Muse-Chat-MCP
-npm install
-npm run selftest        # log in to Muse once
-node muse-cli.mjs "Say hello in three words."
+npm ci
+npm test
 ```
 
 ## Layout
@@ -17,7 +16,9 @@ node muse-cli.mjs "Say hello in three words."
 | File | Role |
 | --- | --- |
 | `muse-driver.mjs` | Playwright driver: selectors, `_run`/`chat`/`chatStream`, `_serial` queue, persistent launch with CDP fallback |
-| `muse-server.mjs` | MCP stdio server (7 tools) + starts the shim; `--self-test`, `--dump-dom`, `--serve-only` |
+| `muse-server.mjs` | MCP stdio server (12 tools) and optional HTTP shim |
+| `muse-video.mjs` | Video request recognition, approval checks and upload recovery |
+| `setup-codex.mjs` | Optional user-level registration for Codex |
 | `muse-openai-shim.mjs` | OpenAI-compatible HTTP shim (SSE, tool parsing, `SHAPE_RULES`) |
 | `muse-cli.mjs` | Thin CLI over the shim |
 
@@ -33,10 +34,11 @@ node muse-cli.mjs "Say hello in three words."
 
 ## Verify
 
-```bash
-npm run selftest                      # browser + login + composer
-node muse-cli.mjs "Hi in 3 words."    # end-to-end through the shim
-```
+Run `npm test` with Node.js 22 or newer and Chrome installed. For Edge,
+set `MUSE_CHANNEL=msedge` in your shell first. The suite uses a temporary
+Codex home, tests MCP over stdio, and mocks Muse in a headless browser.
+It requires no live account. Use `npm run selftest` only for a local browser
+and sign-in check with your chosen profile.
 
 For streaming/shape regressions, start `startShim()` on a spare port and assert the
 concatenated SSE equals the final reply (no duplicated draft).

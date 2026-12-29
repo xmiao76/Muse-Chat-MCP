@@ -1,18 +1,26 @@
-# deps
 node_modules/
-package-lock.json
-
-# the dedicated Chrome profile that holds YOUR login — never commit this
 .muse-profile/
 *.muse-profile/
-
-# captures / secrets — never commit
-*.har
+ChromeProfile/
+EdgeProfile/
+.codex/
+config.toml
+downloads/
+playwright-report/
+test-results/
+coverage/
 .env
 .env.*
+.npmrc
+*.har
 *.log
-
-# os / editor
+*.mp4
+*.webm
+*.mov
+*.pem
+*.key
+cookies*.json
+storageState*.json
 .DS_Store
 Thumbs.db
 .idea/

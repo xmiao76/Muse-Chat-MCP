@@ -10,7 +10,9 @@ driving a real, logged-in Chrome with Playwright. See `README.md` for usage.
 ## Map
 
 - `muse-driver.mjs` — browser driver (selectors, `_run`/`chat`/`chatStream`, `_serial`).
-- `muse-server.mjs` — MCP stdio server (7 tools) + shim bootstrap; `--self-test`,
+- `muse-video.mjs` — video detection, approval validation and delivery checks.
+- `setup-codex.mjs` — optional Codex registration for Chrome and Edge.
+- `muse-server.mjs` — MCP stdio server (12 tools) + shim bootstrap, `--self-test`,
   `--dump-dom`, `--serve-only`.
 - `muse-openai-shim.mjs` — OpenAI shim (`/v1/models`, `/v1/chat/completions`).
 - `muse-cli.mjs` — CLI over the shim.
@@ -30,6 +32,10 @@ driving a real, logged-in Chrome with Playwright. See `README.md` for usage.
 ## Verify changes
 
 ```bash
-npm run selftest
-node muse-cli.mjs "Say hello in three words."
+npm ci
+npm test
 ```
+
+Use the synthetic fixtures in `test/` for video approvals and a temporary
+`CODEX_HOME` for registration tests. Keep approval decisions scoped to the
+current prompt and thread. Avoid consuming live Muse quota in automated tests.
