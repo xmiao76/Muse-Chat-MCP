@@ -2,6 +2,8 @@
 // Keep this opt-in outside muse_chat (the OpenAI shim also has decision-only calls).
 export function isVideoRequest(prompt = '') {
   const s = prompt.trim()
+  // "Generate a link for the video" must never authorize a new render.
+  if (/^(?:please\s+)?(?:generate|create|make)\s+(?:(?:a|the|fresh|direct|48[- ]hour|mp4|download|video|public)\s+)*(?:link|url)\b/i.test(s)) return false
   if (/\b(?:script|plan|prompt|caption|summary|thumbnail|storyboard|tutorial|code|description|subtitles?)\b[^.!?\n]{0,30}\b(?:for|of|from)\b/i.test(s)) return false
   return /^(?:please\s+)?(?:generate|create|make|render|produce)\b[^!?\n]{0,90}?\b(?:video|mp4|clip|animation)\b(?!\s+(?:script|player|plan|prompt|caption|summary|thumbnail|storyboard|tutorial|code|description|subtitles?)\b)/i.test(s)
     || /^(?:please\s+)?animate\s+(?:this|the|my|these|an?)\b/i.test(s)
@@ -10,23 +12,33 @@ export function isVideoRequest(prompt = '') {
 
 // The file will be public to anyone with its URL. Require an explicit request
 // for a link, even when the caller explicitly enabled video polling.
-export function requestsVideoLink(prompt) {
-  const s = prompt.replace(/\s+/g, ' ')
-  if (/\b(?:private|privately|local only|do not share|never share|don['’]t share)\b|\b(?:no|never|without|do not|don['’]t)\b[^.!?,;]{0,40}\b(?:link|url|upload|public|publish)\b|不(?:要|用|可).{0,12}(?:链接|上传|分享|公开)|私密/i.test(s)) return false
-  return /\b(?:return|provide|give|deliver|include|send|share|post|supply|output|need|want)\b[^.!?;]{0,96}\b(?:link|url)\b|(?:返回|提供|给我|附上|发我|输出).{0,24}(?:链接|地址|URL)/i.test(s)
+export function forbidsVideoLink(prompt) {
+  return /\b(?:private|privately|local only|do not share|never share|don['’]t share)\b|\b(?:no|never|without|do not|don['’]t)\b[^.!?,;]{0,40}\b(?:links?|urls?|upload|public|publish|sharing)\b|不(?:要|用|可).{0,12}(?:链接|上传|分享|公开)|私密/i.test(prompt.replace(/\s+/g, ' '))
 }
 
-// An interrupted upload can be recovered without paying for another render.
-// Authorize only this link-only follow-up, bound to the preceding generated file.
+export function requestsVideoLink(prompt) {
+  const s = prompt.replace(/\s+/g, ' ')
+  if (forbidsVideoLink(s)) return false
+  if (/\b(?:link|url)\s+(?:to|for)\s+(?:the |my |an? )?(?:source|reference|attachment|image|website|tutorial|documentation)\b/i.test(s)) return false
+  return isVideoLinkRetry(s)
+    || /\b(?:return|provide|give|deliver|include|send|share|post|supply|output|need|want)\b[^.!?;]{0,96}\b(?:link|url)\b|(?:返回|提供|给我|附上|发我|输出).{0,24}(?:链接|地址|URL)/i.test(s)
+}
+
+// Only the fixed recovery request is sent automatically. Recognize a narrow set
+// of equivalent standalone requests from callers without matching extra tasks.
 export const VIDEO_LINK_RETRY = 'Please provide a fresh 48-hour download link for the existing original MP4 in this thread. Use only that generated video. Do not generate a new clip or edit the original.'
 export function isVideoLinkRetry(prompt = '') {
-  return prompt.trim().replace(/\s+/g, ' ') === VIDEO_LINK_RETRY
+  const s = prompt.trim().replace(/\s+/g, ' ')
+  if (s === VIDEO_LINK_RETRY) return true
+  if (/^请?(?:返回|提供|给我|发我)(?:本次|刚刚?|已经?)生成的(?:视频|短片|MP4)的?(?:直接)?下载(?:链接|地址|URL)[。！!]?$/i.test(s)) return true
+  const request = /^(?:please )?(?:provide|send|give|return|share|create|generate|make)(?: me)? (?:a |the )?(?:fresh )?(?:direct )?(?:48[- ]hour )?(?:mp4 )?(?:download )?(?:link|url) (?:for|to) (?:the |this )?(.+?)(?: in this (?:chat|thread))?[.!]?$/i.exec(s)
+  return !!request && /^(?:(?:existing|original|previous|last|just[- ]generated|generated|most recent)(?: original)? (?:video|mp4|clip)|(?:video|mp4|clip) (?:that )?you (?:just )?(?:generated|made|created|rendered))$/i.test(request[1])
 }
 
 // Runs inside the page. Read the prompt and inspect the real Muse card again
 // in the same synchronous step as the click to avoid acting on a changed tab.
-export function inspectVideo({ selectors, prompt, previousUsers, thread, continued, allowLink, expanded,
-  linkRetry = false, allowGeneration = false, generationApproved = false, readOnly = false }) {
+export function inspectVideo({ selectors, prompt, previousUsers, thread, continued, allowLink, expanded, priorPrompt, expectedFile,
+  linkRetry = false, allowGeneration = false, generationApproved = false, approvalSeen = false, readOnly = false }) {
   const clean = s => (s || '').replace(/\s+/g, ' ').trim()
   const visible = e => e.getClientRects().length > 0 && e.checkVisibility({ visibilityProperty: true, opacityProperty: true })
   const blocked = { videoStatus: 'needs_approval', needsApproval: true, approvalReason: 'unrecognized_card' }
@@ -38,20 +50,33 @@ export function inspectVideo({ selectors, prompt, previousUsers, thread, continu
   const users = messages.filter(m => m.matches(selectors.user))
   if (users.length <= previousUsers) return pending
   const user = users.at(-1)
-  const sent = clean(user.innerText).replace(/^(?:You:|User message:)\s*/i, '')
-  const paragraphs = [...user.querySelectorAll('p')].filter(visible).map(e => e.innerText).join(' ')
-  if (users.length !== previousUsers + 1 || !clean(prompt)
-      || (sent !== clean(prompt) && clean(paragraphs) !== clean(prompt))) return changed
+  const matchesPrompt = (el, text) => {
+    const sent = clean(el.innerText).replace(/^(?:You:|User message:)\s*/i, '')
+    const paragraphs = [...el.querySelectorAll('p')].filter(visible).map(e => e.innerText).join(' ')
+    return !!clean(text) && (sent === clean(text) || clean(paragraphs) === clean(text))
+  }
+  if (users.length !== previousUsers + 1 || !matchesPrompt(user, prompt)) return changed
+  if (linkRetry && (!priorPrompt || users.length < 2 || !matchesPrompt(users.at(-2), priorPrompt))) {
+    return { ...blocked, approvalReason: 'unverified_previous_request' }
+  }
   const replies = messages.slice(messages.indexOf(user) + 1).filter(m => m.matches(selectors.assistant))
   // A link-only request can receive an approval before any assistant text.
   // Limit its scope to the immediately preceding turn's rendered media.
   const prior = linkRetry && users.length >= 2
     ? messages.slice(messages.indexOf(users.at(-2)) + 1, messages.indexOf(user)).filter(m => m.matches(selectors.assistant))
     : []
-  const clips = new Set((linkRetry ? prior : replies).flatMap(m =>
-    [...m.querySelectorAll('[aria-label^="Open animated video "]')].map(el =>
-      clean(el.getAttribute('aria-label')).slice('Open animated video '.length))))
+  const clipSelector = '[aria-label^="Open animated video "]'
+  const clipNodes = (linkRetry ? prior : replies).flatMap(m => [...m.querySelectorAll(clipSelector)])
+  const clips = new Set(clipNodes.map(el => clean(el.getAttribute('aria-label')).slice('Open animated video '.length)))
   const generated = /^media-generation-[\w-]+-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.mp4$/i
+  const file = clips.size === 1 ? [...clips][0] : null
+  if (expectedFile && file !== expectedFile) return { ...blocked, approvalReason: 'clip_mismatch' }
+  const responses = [...prior, ...replies].map(m => clean(m.innerText)).join('\n')
+  const refused = /\b(?:cancelled|canceled|denied|declined|refused|rejected|private|do not share|not authorized|not approved|not allowed)\b|拒绝|取消|私密/i.test(responses)
+  if (linkRetry && (refused || !file || !generated.test(file) || !clipNodes.some(visible) || !thread?.startsWith('/thread/')
+      || replies.some(m => m.querySelector(clipSelector)))) {
+    return { ...blocked, approvalReason: refused ? 'sharing_declined' : 'missing_or_ambiguous_clip' }
+  }
   const urls = new Set()
   for (const message of replies) {
     for (const el of message.querySelectorAll('a[href], video[src], video source[src]')) {
@@ -76,16 +101,24 @@ export function inspectVideo({ selectors, prompt, previousUsers, thread, continu
   if ([...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].some(visible)) {
     return { ...blocked, approvalReason: 'other_dialog' }
   }
-  const panels = [...document.querySelectorAll(selectors.approvalStack)].filter(e => visible(e) && e.querySelector('button'))
+  const panels = [...document.querySelectorAll(selectors.approvalStack)].filter(e =>
+    visible(e) && e.querySelector('button, [data-testid="hatch-inline-approval-card"]'))
   if (!panels.length) {
+    if ([...document.querySelectorAll(selectors.stopButton)].some(visible)
+        || document.querySelector(selectors.composerRoot)?.getAttribute('aria-busy') === 'true') return pending
+    const eligible = allowLink && !linkRetry && previousUsers === 0 && !!thread?.startsWith('/thread/')
+      && thread !== '/thread/new' && !!file && generated.test(file) && clipNodes.some(visible) && !refused
+      && !replies.some(m => m.querySelector('a[href]') || /https?:\/\//i.test(m.innerText))
     if (/upload (?:attempt )?(?:was )?interrupted/i.test(last)) {
-      // Let the last reply finish streaming before deciding that delivery failed.
-      if ([...document.querySelectorAll(selectors.stopButton)].some(visible)) return pending
-      const canRetryLink = allowLink && !linkRetry && previousUsers === 0 && !!thread?.startsWith('/thread/')
-        && clips.size === 1 && generated.test([...clips][0]) && /no download link/i.test(last)
-        && !/\b(?:cancelled|canceled|denied|declined|refused|rejected|private)\b/i.test(last)
-      return { videoStatus: 'upload_interrupted', canRetryLink,
+      return { videoStatus: 'upload_interrupted', canRetryLink: eligible && /no download link/i.test(last),
+        retryFile: file, responses,
         error: 'Muse interrupted link creation. Check the existing video before generating another.' }
+    }
+    // Muse sometimes finishes with just the playable clip and no upload task.
+    // Keep polling first so a delayed card or the link itself can arrive.
+    if (eligible && !continued && !expanded && !approvalSeen && replies.at(-1)?.querySelector(clipSelector)
+        && !/\b(?:uploading|publishing|creating (?:a |the )?link|awaiting approval)\b/i.test(last)) {
+      return { ...pending, canRetryLink: true, retryFile: file, responses }
     }
     return pending
   }
@@ -111,7 +144,7 @@ export function inspectVideo({ selectors, prompt, previousUsers, thread, continu
     approve.click()
     return { videoStatus: 'confirming', clicked: true, stage: 'generation' }
   }
-  if (!allowLink || !label.startsWith('Allow Muse to upload this file and create a public link?')) return blocked
+  if (!allowLink || refused || !label.startsWith('Allow Muse to upload this file and create a public link?')) return blocked
   if ((linkRetry || previousUsers > 0) && clips.size !== 1) return { ...blocked, approvalReason: 'missing_or_ambiguous_clip' }
   if (continued) return { videoStatus: 'confirming' }
   const preview = card.querySelector('[data-testid="hatch-approval-request-preview"]')
@@ -134,7 +167,7 @@ export function inspectVideo({ selectors, prompt, previousUsers, thread, continu
       || Expires !== 'In 48 hr') return { ...blocked, approvalReason: 'unexpected_upload_details' }
   if (clips.size && (clips.size !== 1 || !clips.has(File))) return { ...blocked, approvalReason: 'clip_mismatch' }
   if (!linkRetry && !replies.length) return { ...blocked, approvalReason: 'awaiting_video_reply' }
-  if (disabled) return pending
+  if (disabled) return { ...pending, waitingForApproval: true }
   approve.click()
   return { videoStatus: 'confirming', clicked: true, stage: 'link' }
 }

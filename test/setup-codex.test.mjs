@@ -71,6 +71,7 @@ test('a fresh registration works over MCP stdio from another directory', { timeo
   const client = new Client({ name: 'muse-setup-test', version: '1.0.0' })
   t.after(() => client.close())
   await client.connect(new StdioClientTransport({ command, args, env: { ...process.env, ...env }, cwd: tmpdir() }))
+  assert.equal(client.getServerVersion().version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version)
   const { tools } = await client.listTools()
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
     'muse_chat', 'muse_chats', 'muse_close', 'muse_dump_dom', 'muse_login', 'muse_media',
@@ -78,6 +79,7 @@ test('a fresh registration works over MCP stdio from another directory', { timeo
   ])
   const response = await client.callTool({ name: 'muse_status', arguments: {} })
   const status = JSON.parse(response.content[0].text)
+  assert.equal(status.connectorVersion, client.getServerVersion().version)
   assert.equal(status.browserRunning, false)
   assert.equal(status.profileDir, env.MUSE_PROFILE_DIR)
 })

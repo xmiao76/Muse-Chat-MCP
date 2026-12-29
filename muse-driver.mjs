@@ -26,7 +26,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { inspectVideo, isVideoRequest, requestsVideoLink, isVideoLinkRetry, VIDEO_LINK_RETRY } from './muse-video.mjs'
+import { inspectVideo, isVideoRequest, forbidsVideoLink, requestsVideoLink, isVideoLinkRetry, VIDEO_LINK_RETRY } from './muse-video.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -57,6 +57,18 @@ const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 const STREAM_QUIET_MS = Number(process.env.MUSE_STREAM_QUIET_MS || 600)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// Runs in the browser. Attachment labels can precede the actual prompt.
+function videoPromptText(el) {
+  const paragraphs = [...el.querySelectorAll('p')].filter(e => e.getClientRects().length)
+  const text = paragraphs.length ? paragraphs.map(e => e.innerText).join(' ') : el.innerText
+  return text.replace(/^(You:|User message:)\s*/i, '').trim()
+}
+
+function sameLinkCandidate(a, b) {
+  return !!a?.canRetryLink && !!b?.canRetryLink && a.videoStatus === b.videoStatus
+    && a.retryFile === b.retryFile && a.responses === b.responses
+}
 
 class MuseDriver {
   constructor() {
@@ -346,19 +358,33 @@ class MuseDriver {
   async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat, video = false } = {}) {
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
+    const linkOnly = isVideoLinkRetry(prompt)
+    if (video && linkOnly && (newThread || hasFiles)) {
+      throw new Error('A video link follow-up needs the existing Muse thread and no new attachments.')
+    }
     const p = await this.requirePage()
     if (newThread) await this._newChat({ requireFresh: video })
-    else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
-    else await this.gotoApp()
-    await this.waitForComposer()
+    else if (chat !== undefined && chat !== null && chat !== '') {
+      if (!linkOnly || chat !== p.url()) await this._openChat(chat, { waitForEditor: false })
+    } else await this.gotoApp()
 
     // Clear any transient error notice.
     this.lastError = null
+    const dialogs = p.locator(SELECTORS.approvalStack + ':visible button:visible, [role="dialog"]:visible, [role="alertdialog"]:visible')
+    if (!video || !await dialogs.count()) await this.waitForComposer()
     if (video) {
       if (new URL(p.url()).origin !== 'https://muse.ai') throw new Error('Expected Muse video composer.')
-      if (await p.locator(SELECTORS.approvalStack + ':visible button:visible, [role="dialog"]:visible').count()) {
+      if (linkOnly && !/^\/thread\/(?!new\/?$)[\w-]+\/?$/.test(new URL(p.url()).pathname)) {
+        throw new Error('Use the original video thread URL for a download link follow-up.')
+      }
+      if (await dialogs.count()) {
         return { reply: '', messages: [], threadUrl: p.url(), elapsedMs: 0, needsApproval: true,
-          videoStatus: 'not_sent', error: 'An existing dialog needs attention. Video prompt not submitted.' }
+          videoStatus: 'not_sent', error: 'An existing dialog needs attention. Video prompt not submitted. Resume an authorized clip with muse_wait_video.' }
+      }
+      if (linkOnly && ((await this.composerText()).trim() ||
+          await p.locator(SELECTORS.fileInput).evaluateAll(inputs => inputs.some(el => el.files?.length)))) {
+        return { reply: '', messages: [], threadUrl: p.url(), elapsedMs: 0, videoStatus: 'not_sent',
+          error: 'The composer contains a draft or attachment. Link request not submitted.' }
       }
     }
 
@@ -419,6 +445,8 @@ class MuseDriver {
     let timedOut = false
 
     while (Date.now() < deadline) {
+      // A manual-mode follow-up may show a card without any assistant text.
+      if (linkOnly && await p.locator(SELECTORS.approvalStack + ':visible button:visible').count()) break
       const stop = await p.locator(SELECTORS.stopButton).count()
       if (stop > 0) started = true
       const n = await p.locator(SELECTORS.assistant).count()
@@ -463,6 +491,7 @@ class MuseDriver {
       ...(this.lastError ? { error: this.lastError } : {}),
       ...(timedOut ? { timedOut: true } : {}),
       ...(needsApproval ? { needsApproval: true } : {}),
+      ...(needsApproval && linkOnly ? { approvalReason: 'automatic_approvals_disabled' } : {}),
     }
   }
 
@@ -488,11 +517,7 @@ class MuseDriver {
       }
       const users = p.locator(SELECTORS.user)
       await users.last().waitFor({ state: 'visible', timeout: 10000 })
-      const prompt = await users.last().evaluate(el => {
-        const paragraphs = [...el.querySelectorAll('p')].filter(e => e.getClientRects().length)
-        const text = paragraphs.length ? paragraphs.map(e => e.innerText).join(' ') : el.innerText
-        return text.replace(/^(You:|User message:)\s*/i, '').trim()
-      })
+      const prompt = await users.last().evaluate(videoPromptText)
       if (!isVideoRequest(prompt) && !isVideoLinkRetry(prompt)) throw new Error('Latest message is not a recognized video request.')
       return this._waitVideo(p, { previousUsers: await users.count() - 1, prompt, t0: Date.now(), timeoutMs })
     })
@@ -505,32 +530,41 @@ class MuseDriver {
 
   // Called inside the serialized video watcher. Never clear a draft, navigate,
   // submit a second render or retry a send with an unknown result.
-  async _recoverVideoLink(p, check, key) {
+  async _recoverVideoLink(p, check, key, candidate) {
     const editor = p.locator(SELECTORS.editor).first()
-    if (this._continuedVideos.has(key) || !await editor.isEditable({ timeout: 1500 })
-        || (await this.composerText()).trim() || await p.locator(SELECTORS.fileInput).evaluateAll(
-          inputs => inputs.some(el => el.files?.length))) return false
+    const stillEligible = async () => {
+      const current = await p.evaluate(inspectVideo, { ...check, readOnly: true })
+      return sameLinkCandidate(current, candidate)
+        && !await p.locator(SELECTORS.fileInput).evaluateAll(inputs => inputs.some(el => el.files?.length))
+    }
+    if (this._continuedVideos.has(key) || !await editor.isVisible() || !await editor.isEditable({ timeout: 1500 })
+        || (await this.composerText()).trim() || !await stillEligible()) return false
     await editor.click({ timeout: 1500 })
-    const stillInterrupted = async () => (await p.evaluate(inspectVideo, { ...check, readOnly: true })).canRetryLink === true
-    if (!await stillInterrupted() || (await this.composerText()).trim()) return false
+    if (!await stillEligible() || (await this.composerText()).trim()
+        || !await editor.evaluate(el => el.contains(document.activeElement))) return false
     this._rememberVideoAction(key)
     await p.keyboard.insertText(VIDEO_LINK_RETRY)
-    if ((await this.composerText()).trim() !== VIDEO_LINK_RETRY || !await stillInterrupted()
+    if ((await this.composerText()).trim() !== VIDEO_LINK_RETRY || !await stillEligible()
         || !await editor.evaluate(el => el.contains(document.activeElement))) return false
     await p.keyboard.press('Enter')
     return true
   }
 
-  async _waitVideo(p, { previousUsers, prompt, t0, timeoutMs }) {
+  async _waitVideo(p, { previousUsers, prompt, t0, timeoutMs, expectedFile, priorPrompt }) {
     const deadline = t0 + timeoutMs
     const linkRetry = isVideoLinkRetry(prompt)
     const allowGeneration = isVideoRequest(prompt)
     const allowLink = (allowGeneration || linkRetry) && requestsVideoLink(prompt)
-    let expanded = false
-    let cardSince = 0
-    let interruptedSince = 0
     let threadUrl = p.url()
     let thread = new URL(threadUrl).pathname
+    if (linkRetry && !priorPrompt && previousUsers > 0) {
+      const previous = p.locator(SELECTORS.user).nth(previousUsers - 1)
+      priorPrompt = await previous.evaluate(videoPromptText, undefined, { timeout: 1500 }).catch(() => '')
+      if (!isVideoRequest(priorPrompt) || forbidsVideoLink(priorPrompt)) priorPrompt = ''
+    }
+    let expanded = false
+    let cardSince = 0
+    let candidate
     let key = thread + ':' + previousUsers
     let continued = this._continuedVideos.has(key)
     let generationApproved = this._continuedVideos.has(key + ':generation')
@@ -555,12 +589,15 @@ class MuseDriver {
       }
       try {
         const check = { selectors: SELECTORS, previousUsers, prompt, thread, continued, allowLink,
-          expanded, linkRetry, allowGeneration, generationApproved }
+          expanded, linkRetry, allowGeneration, generationApproved, priorPrompt, expectedFile,
+          approvalSeen: this._continuedVideos.has(key + ':card') }
         state = await p.evaluate(inspectVideo, check)
+        if (state.needsApproval || state.expanded || state.waitingForApproval) this._rememberVideoAction(key + ':card')
         if (state.expanded) expanded = true
         // Muse mounts the card, its controls and its preview in separate renders.
         // Recheck briefly without taking any action on an incomplete card.
         if (state.needsApproval) {
+          candidate = undefined
           cardSince ||= Date.now()
           if (Date.now() - cardSince < 3500 && deadline - Date.now() > 300) {
             await sleep(250)
@@ -568,16 +605,23 @@ class MuseDriver {
           }
         } else cardSince = 0
         if (state.canRetryLink && deadline - Date.now() > 5000) {
-          interruptedSince ||= Date.now()
-          if (Date.now() - interruptedSince < 1400) {
+          if (!sameLinkCandidate(candidate, state)) {
+            candidate = { ...state, since: Date.now() }
+          }
+          const quietMs = state.videoStatus === 'upload_interrupted' ? 1400 : 6000
+          if (Date.now() - candidate.since < quietMs) {
             await sleep(500)
             continue
           }
-          if (await this._recoverVideoLink(p, check, key + ':retry')) {
-            const result = await this._waitVideo(p, { previousUsers: previousUsers + 1, prompt: VIDEO_LINK_RETRY, t0, timeoutMs })
+          if (await this._recoverVideoLink(p, check, key + ':retry', candidate)) {
+            const result = await this._waitVideo(p, { previousUsers: previousUsers + 1, prompt: VIDEO_LINK_RETRY,
+              t0, timeoutMs, priorPrompt: prompt, expectedFile: candidate.retryFile })
             return { ...result, linkRetry: true, generationApproved, continued: continued || result.continued }
           }
-        } else interruptedSince = 0
+          if (state.videoStatus === 'pending') {
+            state = { videoStatus: 'link_missing', error: 'Clip ready. Check the composer and resume with muse_wait_video without generating again.' }
+          }
+        } else candidate = undefined
       } catch {
         // A navigation during a click is ambiguous. Stop instead of repeating the action.
         return { reply: '', messages: [], threadUrl, elapsedMs: Date.now() - t0, videoStatus: 'interrupted',

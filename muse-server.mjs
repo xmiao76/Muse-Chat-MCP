@@ -23,6 +23,8 @@
  *   MUSE_CHANNEL       chrome | msedge   (default chrome)
  * ------------------------------------------------------------------
  */
+import { readFileSync, realpathSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
@@ -31,6 +33,7 @@ import { isVideoRequest, isVideoLinkRetry } from './muse-video.mjs'
 import { startShim } from './muse-openai-shim.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const asText = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] })
 const wrap = (fn) => async (args) => {
   try {
@@ -42,16 +45,16 @@ const wrap = (fn) => async (args) => {
 }
 
 export function buildServer() {
-  const server = new McpServer({ name: 'muse', version: '0.1.0' })
+  const server = new McpServer({ name: 'muse', version })
 
   server.registerTool(
     'muse_status',
     {
       title: 'Muse status',
-      description: 'Report whether the Muse browser is running, whether you are logged in to muse.ai, and whether the chat composer is ready.',
+      description: 'Report the running connector version, browser and Muse login state, and chat composer readiness.',
       inputSchema: {},
     },
-    wrap(async () => driver.status()),
+    wrap(async () => ({ connectorVersion: version, ...await driver.status() })),
   )
 
   server.registerTool(
@@ -80,11 +83,11 @@ export function buildServer() {
     'muse_chat',
     {
       title: 'Chat with Muse',
-      description: 'Send a prompt to Muse. Direct video requests watch for one-time generation approval. An explicit download link request permits a 48-hour MP4 upload accessible to anyone with the link and one link-only follow-up if the upload was interrupted. Use muse_wait_video on timeout. Never resubmit a pending render.',
+      description: 'Send a prompt to Muse. For a new clip, use a fresh thread and ask for the video download link if wanted. An explicit link request permits a matching MP4 upload accessible to anyone with the link for 48 hours. If the clip arrives without the link, the watcher can ask once for that same file. Resume with muse_wait_video on timeout. Never resubmit the render.',
       inputSchema: {
         prompt: z.string().optional().describe('The message to send. May be empty when attaching files.'),
         timeout_sec: z.number().int().positive().max(1800).optional().describe('Max wait in seconds (default 900 for video, 240 otherwise).'),
-        video: z.boolean().optional().describe('Watch for video delivery. Auto-detected for direct video requests. Set false to disable watching, automatic approvals and link recovery for this call.'),
+        video: z.boolean().optional().describe('Leave unset or true for generation AND download-link follow-ups. False disables watching, all automatic approvals and link recovery for this call.'),
         new_thread: z.boolean().optional().describe('Start a new thread before sending (default false = continue current thread).'),
         files: z.array(z.string()).optional().describe('Absolute paths or URLs of images/videos/files to attach to the message.'),
         chat: z.union([z.string(), z.number()]).optional().describe('Target chat by title, index, thread URL, or thread id (default: main chat).'),
@@ -103,7 +106,7 @@ export function buildServer() {
     'muse_wait_video',
     {
       title: 'Wait for a Muse video',
-      description: 'Resume the original video request, including its one-time approvals. When the prompt explicitly requested a link, allow a 48-hour public MP4 link and one link-only follow-up after an interrupted upload. Never resubmits video generation.',
+      description: 'Resume a video or its link-only follow-up in the original thread, including one-time approvals. For an explicitly requested link, recover a missing link once and allow the matching 48-hour public MP4 upload. Never resubmits the render.',
       inputSchema: {
         chat: z.string().url().describe('Exact https://muse.ai/thread/... threadUrl from muse_chat.'),
         timeout_sec: z.number().int().positive().max(1800).optional().describe('Max seconds to wait (default 900).'),
@@ -244,7 +247,10 @@ async function main() {
   process.stdin.on('close', shutdown)
 }
 
-main().catch((err) => {
-  log('fatal:', err)
-  process.exit(1)
-})
+// Older Node 22 releases have no import.meta.main.
+if (import.meta.main ?? (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url)) {
+  main().catch((err) => {
+    log('fatal:', err)
+    process.exit(1)
+  })
+}

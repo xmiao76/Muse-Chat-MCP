@@ -1,14 +1,18 @@
 import test, { before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { buildServer } from '../muse-server.mjs'
 import { driver, SELECTORS } from '../muse-driver.mjs'
-import { isVideoRequest, requestsVideoLink, inspectVideo, VIDEO_LINK_RETRY } from '../muse-video.mjs'
+import { isVideoRequest, isVideoLinkRetry, requestsVideoLink, inspectVideo, VIDEO_LINK_RETRY } from '../muse-video.mjs'
 
 const prompt = 'Generate one new 4-second MP4 animation using the attached frame. Return the download link.'
 const origin = 'https://muse.ai'
 const file = 'media-generation-boat-0-12345678-abcd-1234-9876-abcdef012345.mp4'
 const bubble = '<div role="button" aria-label="Open animated video ' + file + '">Video duration: 0:05</div>'
 const interrupted = "Missing part: no download link — the upload attempt was interrupted and its outcome is unknown, so I didn't retry it."
+const followUp = 'Please provide the direct download link for the video you just generated in this thread.'
 const approval = `<div data-hatch-composer-approval-stack>
   <div data-testid="hatch-inline-approval-card" data-hatch-single-approval="true" data-hatch-approval-surface="chat">
     <span>Allow Muse to upload this file and create a public link?</span>
@@ -68,12 +72,108 @@ const seed = async () => {
   await page.locator('textarea').fill(prompt)
   await page.locator('textarea').press('Enter')
 }
+
+async function connectMuse(t) {
+  const server = buildServer()
+  const client = new Client({ name: 'muse-video-test', version: '1.0.0' })
+  const [a, b] = InMemoryTransport.createLinkedPair()
+  t.after(async () => { await client.close(); await server.close() })
+  await server.connect(b)
+  await client.connect(a)
+  return async (name, args) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.ok(!result.isError, result.content[0].text)
+    return JSON.parse(result.content[0].text)
+  }
+}
+
+async function stageExistingClip() {
+  await seed()
+  await page.evaluate(({ bubble, approval, file }) => {
+    window.addReply('Here is your original video.')
+    window.addReply(bubble)
+    document.querySelector('textarea').addEventListener('keydown', e => {
+      if (e.key !== 'Enter') return
+      document.querySelector('main').lastElementChild.remove()
+      document.body.insertAdjacentHTML('beforeend', approval)
+      document.querySelector('[data-hatch-approval-primary-action]').onclick = () => {
+        window.addReply('<a href="/files/' + file + '">Original MP4</a>')
+      }
+    })
+  }, { bubble, approval, file })
+}
+
+test('MCP watches a natural download follow-up with video omitted and no reply before Allow', async t => {
+  const call = await connectMuse(t)
+  await stageExistingClip()
+  const r = await call('muse_chat', { prompt: followUp, chat: page.url(), timeout_sec: 5 })
+  assert.equal(r.videoStatus, 'ready')
+  assert.equal(r.generationApproved, false)
+  assert.equal(r.linkRetry, true)
+  assert.equal(r.continued, true)
+  assert.deepEqual(r.videoUrls, [origin + '/files/' + file])
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [2, 1])
+})
+
+test('MCP video:false leaves the card alone. A separate wait can resume without resending', async t => {
+  const call = await connectMuse(t)
+  await stageExistingClip()
+  const manual = await call('muse_chat', { prompt: followUp, chat: page.url(), video: false, timeout_sec: 5 })
+  assert.equal(manual.needsApproval, true)
+  assert.equal(manual.approvalReason, 'automatic_approvals_disabled')
+  assert.ok(!manual.timedOut)
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [2, 0])
+  await page.locator('textarea').evaluate(el => { el.hidden = true })
+  const resumed = await call('muse_wait_video', { chat: manual.threadUrl, timeout_sec: 4 })
+  assert.equal(resumed.videoStatus, 'ready')
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [2, 1])
+})
+
+test('link-only approval rejects changed, ambiguous, private and unrelated clips', async () => {
+  await stageExistingClip()
+  await page.locator('textarea').fill(followUp)
+  await page.locator('textarea').press('Enter')
+  const check = { prompt: followUp, previousUsers: 1, priorPrompt: prompt, linkRetry: true }
+  assert.equal((await watch({ ...check, expectedFile: file.replace('boat', 'another') })).approvalReason, 'clip_mismatch')
+  await page.locator('dd').first().evaluate(el => { el.textContent = el.textContent.replace('boat', 'another') })
+  assert.equal((await watch(check)).approvalReason, 'clip_mismatch')
+  await page.locator('dd').first().evaluate((el, name) => { el.textContent = name }, file)
+  const originalPrompt = page.locator(SELECTORS.user).first()
+  for (const text of ['Generate a video. Keep it private.', 'Generate a clip. Do not upload.', 'Describe the attachment.']) {
+    await originalPrompt.evaluate((el, value) => { el.innerText = value }, text)
+    const r = await driver.waitVideo(page.url(), 250)
+    assert.equal(r.approvalReason, 'unverified_previous_request')
+  }
+  await originalPrompt.evaluate((el, text) => { el.innerText = text }, prompt)
+  await page.locator(SELECTORS.user).last().evaluate((el, extra) => {
+    el.previousElementSibling.insertAdjacentHTML('beforeend', extra)
+  }, bubble.replace('boat', 'another'))
+  assert.equal((await watch(check)).approvalReason, 'missing_or_ambiguous_clip')
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [2, 0])
+})
 test('recognizes clip generation but leaves ordinary requests alone', () => {
   for (const s of [prompt, 'Generate one MP4 video', 'Please make a video.', '生成一个四秒的视频']) {
     assert.equal(isVideoRequest(s), true, s)
   }
   for (const s of ['Generate a caption for this video', 'Make a video script', 'Review this video', 'Hello']) {
     assert.equal(isVideoRequest(s), false, s)
+  }
+})
+test('recognizes explicit follow-ups about the existing clip, never mixed requests', () => {
+  for (const s of [followUp, VIDEO_LINK_RETRY, 'Send me a download URL for the existing MP4.',
+    'Generate a direct MP4 download link for the video you just generated in this chat.',
+    'Create a link to the original video.',
+    'Please give me the 48-hour link for the clip you just made.', '请提供刚刚生成的视频的下载链接。']) {
+    assert.equal(isVideoLinkRetry(s), true, s)
+    assert.equal(isVideoRequest(s), false, s)
+    assert.equal(requestsVideoLink(s), true, s)
+  }
+  for (const s of ['How can I get the download link?', 'Please send a link.',
+    'Return the download link for my attachment.', 'Send a link for a different video.',
+    'Do not provide the download link for the video you just generated.',
+    followUp + ' Also post it to my feed.', followUp + ' Keep it private.',
+    'Please provide a permanent link for the last MP4.', 'Please link to the video tutorial.']) {
+    assert.equal(isVideoLinkRetry(s), false, s)
   }
 })
 test('waits past initial reply, confirms once and returns only the new clip', async () => {
@@ -160,7 +260,8 @@ test('only an explicit link request can grant a public upload', () => {
     assert.equal(requestsVideoLink(s), true)
   }
   for (const s of ['Generate a video.', 'No link please.', 'Please do not send a link.',
-    'Keep private. Return a download link.', 'Do not upload. Include a link.', '不要提供下载链接']) {
+    'Keep private. Return a download link.', 'Do not upload. Include a link.', '不要提供下载链接',
+    'Generate a video. Include a link to my website.', 'Generate a clip. Return the link for the reference image.']) {
     assert.equal(requestsVideoLink(s), false)
   }
 })
@@ -317,8 +418,8 @@ test('a mismatched generated file or ambiguous clip cannot be shared', async () 
   assert.equal(await page.evaluate(() => window.clicks), 0)
 })
 
-test('interrupted upload sends only one link request and never a second render', async () => {
-  await page.evaluate(({approval, bubble, file, interrupted}) => {
+async function simulateLinkRecovery(completion, call) {
+  await page.evaluate(({approval, bubble, file, completion}) => {
     const editor = document.querySelector('textarea')
     window.prompts = []
     editor.addEventListener('keydown',e=>{
@@ -326,7 +427,7 @@ test('interrupted upload sends only one link request and never a second render',
       window.prompts.push([...document.querySelectorAll('[data-message-role=user]')].at(-1).innerText)
       if(window.sends === 1) {
         window.addReply(bubble)
-        window.addReply(interrupted)
+        if (completion) window.addReply(completion)
       } else {
         document.querySelector('main').lastElementChild.remove()
         document.body.insertAdjacentHTML('beforeend',approval)
@@ -335,12 +436,88 @@ test('interrupted upload sends only one link request and never a second render',
         }
       }
     })
-  },{approval,bubble,file,interrupted})
-  const r = await driver.chat(prompt, { video:true, timeoutMs:10000 })
+  },{approval,bubble,file,completion})
+  const r = call ? await call('muse_chat', { prompt, timeout_sec: 18 })
+    : await driver.chat(prompt, { video: true, timeoutMs: 18000 })
   assert.equal(r.videoStatus,'ready')
   assert.equal(r.linkRetry,true)
   assert.deepEqual(await page.evaluate(()=>window.prompts),['You: '+prompt,'You: '+VIDEO_LINK_RETRY])
   assert.equal(await page.evaluate(()=>window.clicks),1)
+  const resumed = await driver.waitVideo(page.url(), 2000)
+  assert.equal(resumed.videoStatus, 'ready')
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [2, 1])
+}
+
+test('interrupted upload sends only one link request and never a second render', async () => {
+  await simulateLinkRecovery(interrupted)
+})
+
+test('completed video bubble with no link recovers in the original call', async t => {
+  const call = await connectMuse(t)
+  await simulateLinkRecovery(null, call)
+})
+
+test('a late direct link cancels link recovery and never sends a follow-up', async () => {
+  await seed()
+  await page.evaluate(({ bubble, file }) => {
+    window.addReply(bubble)
+    setTimeout(() => window.addReply('<a href="/files/' + file + '">Download MP4</a>'), 1600)
+  }, { bubble, file })
+  const r = await driver.waitVideo(page.url(), 15000)
+  assert.equal(r.videoStatus, 'ready')
+  assert.equal(r.linkRetry, false)
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [1, 0])
+})
+
+test('a delayed upload card wins over silent recovery and preserves the original send', async () => {
+  await seed()
+  await page.evaluate(({ bubble, approval, file }) => {
+    window.addReply(bubble)
+    setTimeout(() => {
+      document.body.insertAdjacentHTML('beforeend', approval)
+      document.querySelector('[data-hatch-approval-primary-action]').onclick = () => {
+        window.addReply('<a href="/files/' + file + '">MP4</a>')
+      }
+    }, 1300)
+  }, { bubble, approval, file })
+  const r = await driver.waitVideo(page.url(), 15000)
+  assert.equal(r.videoStatus, 'ready')
+  assert.equal(r.continued, true)
+  assert.equal(r.linkRetry, false)
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [1, 1])
+})
+
+test('a timeout before link recovery resumes once and stops at a draft', async () => {
+  await seed()
+  await page.evaluate(html => window.addReply(html), bubble)
+  const timed = await driver.waitVideo(page.url(), 500)
+  assert.equal(timed.timedOut, true)
+  await page.locator('textarea').fill('keep this draft')
+  const r = await driver.waitVideo(page.url(), 16000)
+  assert.equal(r.videoStatus, 'link_missing')
+  assert.equal(await page.locator('textarea').inputValue(), 'keep this draft')
+  const follow = await driver.chat(followUp, { video: true, timeoutMs: 3000 })
+  assert.equal(follow.videoStatus, 'not_sent')
+  assert.equal(await page.locator('textarea').inputValue(), 'keep this draft')
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [1, 0])
+})
+
+test('silent recovery requires a stable eligible clip and never repeats an upload approval', async () => {
+  await seed()
+  await page.evaluate(html => window.addReply(html), bubble)
+  assert.equal((await watch()).canRetryLink, true)
+  for (const options of [{ allowLink: false }, { continued: true }, { expanded: true }, { approvalSeen: true }]) {
+    assert.ok(!(await watch(options)).canRetryLink)
+  }
+  await page.evaluate(() => document.querySelector('[data-hatch-composer-root]').setAttribute('aria-busy', 'true'))
+  assert.ok(!(await watch()).canRetryLink)
+  await page.evaluate(() => document.querySelector('[data-hatch-composer-root]').removeAttribute('aria-busy'))
+  for (const extra of ['Upload denied.', 'Keep private.', '<a href="/files/other.mp4">Other</a>', bubble.replace('boat', 'another')]) {
+    await page.evaluate(html => window.addReply(html), extra)
+    assert.ok(!(await watch()).canRetryLink)
+    await page.evaluate(() => document.querySelector('main').lastElementChild.remove())
+  }
+  assert.deepEqual(await page.evaluate(() => [window.sends, window.clicks]), [1, 0])
 })
 
 test('no link recovery for a private, denied or ambiguous request, and no draft loss', async () => {

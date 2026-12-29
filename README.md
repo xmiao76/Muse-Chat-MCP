@@ -142,7 +142,7 @@ Add to `claude_desktop_config.json`:
 | `muse_login` | `timeout_sec?` | waits for Meta sign-in to complete |
 | `muse_new_chat` | – | navigates to the home composer |
 | `muse_chat` | `prompt`, `timeout_sec?`, `new_thread?`, `files?`, `chat?`, `video?` | `{ reply, messages, threadUrl, elapsedMs, … }` |
-| `muse_wait_video` | `chat`, `timeout_sec?` | Resumes a pending clip by its Muse thread URL without sending a new prompt. |
+| `muse_wait_video` | `chat`, `timeout_sec?` | Resumes the existing clip or download link. Can ask once for an explicitly requested missing link. |
 | `muse_read_last` | – | latest assistant message (no send) |
 | `muse_chats` | `query?` | list chats (Main chat / Channels / Side chats), optional title filter |
 | `muse_open_chat` | `target` | open a chat (title, index, URL, or id) |
@@ -214,18 +214,32 @@ When `videoStatus` is `ready`, use `videoUrls` or call `muse_media` on the retur
 `threadUrl`. If the wait expires, call `muse_wait_video` with that exact thread URL
 as `chat`. It follows the same approval rules and never resubmits generation.
 
-If Muse explicitly reports an interrupted upload with no download link, the
-watcher can send one link-only follow-up in the same side chat. This requires a
-single original request explicitly asking for a link, one identifiable generated
-MP4 and an empty composer. The approval can appear before any text reply.
-The requested upload and the resulting URL must both match that MP4.
+If Muse delivers the clip alone, the watcher gives the link or upload card
+six seconds to arrive after the clip stabilizes. It can then ask once for
+the existing MP4 link in the same side chat. It also handles an explicitly
+interrupted upload. Recovery requires one original video request that asks
+for a link, one identifiable generated MP4, and an empty, idle composer.
+The follow-up never requests a second render. For a draft or pending
+attachment, resolve it in Muse and use `muse_wait_video` to continue.
+
+To request a link separately, call `muse_chat` with `chat` set to the original
+thread URL and a prompt such as “Please provide the direct download link
+for the video you just generated in this thread.” Leave `video` unset or
+set it to `true`. The preceding turn must contain the generated clip. The
+watcher checks the matching 48-hour card even if it appears before any reply.
+It stops on ambiguous clips, private requests or changed approval terms.
+An explicit `video: false` leaves the card for manual review. To enable the
+watcher for that pending request later, call `muse_wait_video` in the same
+thread. Do not send another generation or link prompt.
+
 An unanswered retry leaves the original clip intact. Check `videoStatus`,
 `generationApproved`, `continued` (upload approved), `linkRetry` and
 `approvalReason` before taking further action. If `needsApproval` is true,
 inspect the unexpected card in Chrome. Keep links out of logs and commits.
 
 Restart the local Muse MCP server after changing the driver. Existing server
-processes keep their previous code until restarted.
+processes keep their previous code until restarted. Call `muse_status` and
+check `connectorVersion` for the version loaded by the current client.
 
 Run `node --test test/muse-video.test.mjs` for isolated Chrome tests with simulated Muse pages.
 
