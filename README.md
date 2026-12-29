@@ -8,7 +8,7 @@ That gives you two front doors:
 
 | Front door | What it is | Use it from |
 | --- | --- | --- |
-| **MCP server** (stdio) | 7 tools: `muse_status`, `muse_login`, `muse_new_chat`, `muse_chat`, `muse_read_last`, `muse_dump_dom`, `muse_close` | Claude Desktop, opencode, Cursor, any MCP host |
+| **MCP server** (stdio) | [12 tools](#mcp-tools) for chat, attachments, video delivery, and browser management | Codex, Claude Desktop, opencode, Cursor, any stdio MCP host |
 | **OpenAI-compatible shim** (HTTP) | `GET /v1/models`, `POST /v1/chat/completions` (stream + non-stream, tool calling) | any OpenAI SDK / `@ai-sdk/openai-compatible` provider |
 
 Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
@@ -21,6 +21,7 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 ## Features
 
 - **MCP tools** over stdio — drop-in for Claude Desktop / opencode / any MCP host.
+- **Video delivery** — [follow a render](#automatic-video-delivery-over-mcp), check generation and sharing approvals, and resume a pending job.
 - **OpenAI-compatible HTTP shim** with **real streaming** (SSE), correct `finish_reason`, and `/v1` error objects.
 - **Prompt-injected tool calling** — expose OpenAI `tools` to Muse and get `tool_calls` back.
 - **Attachments** — send images/video with a prompt (MCP `files`, OpenAI `image_url` parts, CLI `-f`).
@@ -107,7 +108,8 @@ Add to `claude_desktop_config.json`:
 | `muse_status` | – | browser / login / composer state |
 | `muse_login` | `timeout_sec?` | waits for Meta sign-in to complete |
 | `muse_new_chat` | – | navigates to the home composer |
-| `muse_chat` | `prompt`, `timeout_sec?`, `new_thread?`, `files?`, `chat?` | `{ reply, messages, threadUrl, elapsedMs, … }` |
+| `muse_chat` | `prompt`, `timeout_sec?`, `new_thread?`, `files?`, `chat?`, `video?` | `{ reply, messages, threadUrl, elapsedMs, … }` |
+| `muse_wait_video` | `chat`, `timeout_sec?` | Resumes a pending clip by its Muse thread URL without sending a new prompt. |
 | `muse_read_last` | – | latest assistant message (no send) |
 | `muse_chats` | `query?` | list chats (Main chat / Channels / Side chats), optional title filter |
 | `muse_open_chat` | `target` | open a chat (title, index, URL, or id) |
@@ -143,6 +145,56 @@ List them, then target any one for reading or sending:
 > session read or the media tools to retrieve them.
 
 ### Media (generated images & video)
+
+#### Automatic video delivery over MCP
+
+For a direct video request, `muse_chat` follows the original job past the initial
+“Generating…” message. The default video wait is 900 seconds. Use a new side chat
+for each clip so the file belongs to a single request. These tools work with
+stdio MCP clients. Allow at least 960 seconds per call in the host, or use a
+shorter `timeout_sec` and resume with `muse_wait_video`.
+
+```json
+{
+  "name": "muse_chat",
+  "arguments": {
+    "new_thread": true,
+    "prompt": "Generate one short MP4 video of a paper boat. Return the downloadable video link."
+  }
+}
+```
+
+The watcher handles a plain one-time video generation confirmation separately
+from the upload confirmation. Only a direct video request can authorize
+generation. The approval checks expect the English interface. Purchases, extra
+terms, unrelated permissions, ambiguous files and permanent grants still
+require review.
+
+**Anyone with the link can access the MP4 for 48 hours.** Only request the
+link when this is intended. The watcher checks the current thread and prompt,
+inspects the upload details and matches the generated filename against the
+video bubble when present. It can open Show details and wait for the card to
+finish loading. Set `video: false` to disable watching, confirmations and
+recovery for that call. Setting `video: true` alone never authorizes sharing.
+
+When `videoStatus` is `ready`, use `videoUrls` or call `muse_media` on the returned
+`threadUrl`. If the wait expires, call `muse_wait_video` with that exact thread URL
+as `chat`. It follows the same approval rules and never resubmits generation.
+
+If Muse explicitly reports an interrupted upload with no download link, the
+watcher can send one link-only follow-up in the same side chat. This requires a
+single original request explicitly asking for a link, one identifiable generated
+MP4 and an empty composer. The approval can appear before any text reply.
+The requested upload and the resulting URL must both match that MP4.
+An unanswered retry leaves the original clip intact. Check `videoStatus`,
+`generationApproved`, `continued` (upload approved), `linkRetry` and
+`approvalReason` before taking further action. If `needsApproval` is true,
+inspect the unexpected card in Chrome. Keep links out of logs and commits.
+
+Restart the local Muse MCP server after changing the driver. Existing server
+processes keep their previous code until restarted.
+
+Run `node --test test/muse-video.test.mjs` for isolated Chrome tests with simulated Muse pages.
 
 When asked, Muse makes media and replies with a share link (`https://muse.ai/files/<…>/….mp4|.png`).
 Extract and download them:
@@ -349,13 +401,13 @@ opencode, Cursor, Cline, Aider, … anything that can read files.
 
 - **`loggedIn: false`** → run `muse_login` (or `npm run selftest`) and sign in in the Chrome window.
 - **`composerReady: false`** after login → `node muse-server.mjs --dump-dom`; if the DOM changed, re-derive selectors and update `SELECTORS` in `muse-driver.mjs`.
-- **Empty reply / `timedOut`** → raise `timeout_sec`; agent tasks (browsing, VM work) can take minutes. `needsApproval: true` means Muse is waiting on an in-app approval you must click.
+- **Empty reply / `timedOut`** → raise `timeout_sec` for long jobs. Resume pending clips with `muse_wait_video`. `needsApproval: true` means Muse needs a manual decision.
 - **Chrome profile locked** → expected if a Chrome already uses `.muse-profile`. The driver auto-attaches to `http://127.0.0.1:9222` in that case; otherwise close that window, or start Chrome with `--remote-debugging-port=9222` and set `MUSE_CDP`.
 - **`npm` blocked in PowerShell** → call `& "C:\Program Files\nodejs\npm.cmd"` instead of `npm`.
 
 ## Limitations
 
-- **One conversation.** Muse is a single persistent thread; the in-app "new chat" control is unreliable. The shim sends the full transcript each call; `x-muse-thread: new` navigates to `/` first (best-effort fresh context).
+- **New conversations.** For videos, use `new_thread: true` with `muse_chat`. If Muse cannot open a fresh side chat, the tool stops before sending. In the HTTP shim, `x-muse-thread: new` requests a fresh context on a best-effort basis.
 - **Serialized** — one browser, requests run one at a time (auto-queued).
 - **Tool calling is prompt-injected** — best-effort, not a native function-calling API.
 - **DOM-driven** — a Muse UI change can break selectors; `muse_dump_dom` is the escape hatch.

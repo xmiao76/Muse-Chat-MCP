@@ -11,6 +11,7 @@
  *   muse_login     - open muse.ai and wait for Meta sign-in to complete
  *   muse_new_chat  - start a fresh thread
  *   muse_chat      - send a prompt, wait for the reply, return text
+ *   muse_wait_video - resume video delivery in an existing thread
  *   muse_read_last - read the latest assistant message
  *   muse_dump_dom  - diagnostics: transcript HTML + element counts
  *   muse_close     - close the browser
@@ -26,6 +27,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { driver } from './muse-driver.mjs'
+import { isVideoRequest, isVideoLinkRetry } from './muse-video.mjs'
 import { startShim } from './muse-openai-shim.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
@@ -78,18 +80,36 @@ export function buildServer() {
     'muse_chat',
     {
       title: 'Chat with Muse',
-      description: 'Send a prompt to Muse and return the assistant reply once streaming finishes. Uses your own logged-in session and token quota.',
+      description: 'Send a prompt to Muse. Direct video requests watch for one-time generation approval. An explicit download link request permits a 48-hour MP4 upload accessible to anyone with the link and one link-only follow-up if the upload was interrupted. Use muse_wait_video on timeout. Never resubmit a pending render.',
       inputSchema: {
         prompt: z.string().optional().describe('The message to send. May be empty when attaching files.'),
-        timeout_sec: z.number().int().positive().max(1800).optional().describe('Max seconds to wait for the reply (default 240).'),
+        timeout_sec: z.number().int().positive().max(1800).optional().describe('Max wait in seconds (default 900 for video, 240 otherwise).'),
+        video: z.boolean().optional().describe('Watch for video delivery. Auto-detected for direct video requests. Set false to disable watching, automatic approvals and link recovery for this call.'),
         new_thread: z.boolean().optional().describe('Start a new thread before sending (default false = continue current thread).'),
         files: z.array(z.string()).optional().describe('Absolute paths or URLs of images/videos/files to attach to the message.'),
         chat: z.union([z.string(), z.number()]).optional().describe('Target chat by title, index, thread URL, or thread id (default: main chat).'),
       },
     },
-    wrap(async ({ prompt, timeout_sec, new_thread, files, chat }) =>
-      driver.chat(prompt || '', { timeoutMs: (timeout_sec || 240) * 1000, newThread: !!new_thread, files, chat }),
-    ),
+    wrap(async ({ prompt = '', timeout_sec, new_thread, files, chat, video }) => {
+      const waitForVideo = video ?? (isVideoRequest(prompt) || isVideoLinkRetry(prompt))
+      return driver.chat(prompt, {
+        timeoutMs: (timeout_sec ?? (waitForVideo ? 900 : 240)) * 1000,
+        newThread: !!new_thread, files, chat, video: waitForVideo,
+      })
+    }),
+  )
+
+  server.registerTool(
+    'muse_wait_video',
+    {
+      title: 'Wait for a Muse video',
+      description: 'Resume the original video request, including its one-time approvals. When the prompt explicitly requested a link, allow a 48-hour public MP4 link and one link-only follow-up after an interrupted upload. Never resubmits video generation.',
+      inputSchema: {
+        chat: z.string().url().describe('Exact https://muse.ai/thread/... threadUrl from muse_chat.'),
+        timeout_sec: z.number().int().positive().max(1800).optional().describe('Max seconds to wait (default 900).'),
+      },
+    },
+    wrap(async ({ chat, timeout_sec }) => driver.waitVideo(chat, (timeout_sec ?? 900) * 1000)),
   )
 
   server.registerTool(

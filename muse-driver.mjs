@@ -26,6 +26,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { inspectVideo, isVideoRequest, requestsVideoLink, isVideoLinkRetry, VIDEO_LINK_RETRY } from './muse-video.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -64,6 +65,7 @@ class MuseDriver {
     this.browser = null
     this.lastError = null
     this._queue = Promise.resolve()
+    this._continuedVideos = new Set()
   }
 
   /** Serialize browser actions (one window = one action at a time). */
@@ -223,19 +225,24 @@ class MuseDriver {
     return { loggedIn: false, hint: 'Complete the Meta sign-in in the opened Chrome window, then call muse_login again or muse_status.' }
   }
 
-  async _newChat() {
+  async _newChat({ requireFresh = false } = {}) {
     const p = await this.requirePage()
     await this.gotoApp()
     // Prefer the app's own "New side chat" control (reliable); fall back to the home composer.
     try {
-      const btn = p.getByRole('button', { name: /new side chat/i })
-      if (await btn.count()) {
-        await btn.first().click({ timeout: 5000 })
-        await sleep(1200)
-        await this.waitForComposer()
-        return { ok: true, url: p.url() }
+      if (requireFresh) await this.waitForComposer()
+      const btn = p.locator('[data-testid="hatch-chat-compose"]').or(p.getByRole('button', { name: /new side chat/i })).first()
+      await btn.click({ timeout: requireFresh ? 15000 : 5000 })
+      await sleep(1200)
+      if (requireFresh) await p.waitForURL(/^https:\/\/muse\.ai\/thread\//, { timeout: 8000 })
+      await this.waitForComposer()
+      if (requireFresh && await p.locator(SELECTORS.user).count()) {
+        throw new Error('Existing conversation is still visible.')
       }
-    } catch { /* fall through */ }
+      return { ok: true, url: p.url() }
+    } catch {
+      if (requireFresh) throw new Error('Could not confirm a fresh Muse thread. Video prompt not submitted.')
+    }
     await p.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
     await this.waitForComposer()
     return { ok: true, url: p.url() }
@@ -336,17 +343,24 @@ class MuseDriver {
    * Send a prompt and wait for the assistant reply to finish streaming.
    * @returns {Promise<{reply:string, messages:string[], threadUrl:string, elapsedMs:number, error?:string, timedOut?:boolean, needsApproval?:boolean}>}
    */
-  async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat } = {}) {
+  async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat, video = false } = {}) {
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
     const p = await this.requirePage()
-    if (newThread) await this._newChat()
+    if (newThread) await this._newChat({ requireFresh: video })
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
     await this.waitForComposer()
 
     // Clear any transient error notice.
     this.lastError = null
+    if (video) {
+      if (new URL(p.url()).origin !== 'https://muse.ai') throw new Error('Expected Muse video composer.')
+      if (await p.locator(SELECTORS.approvalStack + ':visible button:visible, [role="dialog"]:visible').count()) {
+        return { reply: '', messages: [], threadUrl: p.url(), elapsedMs: 0, needsApproval: true,
+          videoStatus: 'not_sent', error: 'An existing dialog needs attention. Video prompt not submitted.' }
+      }
+    }
 
     // Attach images/videos/files (if any) before typing the prompt.
     if (hasFiles) {
@@ -373,7 +387,14 @@ class MuseDriver {
     await sleep(150)
 
     const t0 = Date.now()
+    const previousUsers = video ? await p.locator(SELECTORS.user).count() : 0
+    if (video && newThread && (previousUsers || !p.url().startsWith('https://muse.ai/thread/'))) {
+      throw new Error('Conversation changed. Video prompt not submitted.')
+    }
     await p.keyboard.press('Enter')
+
+    // A clip can be billed even if the composer is slow to clear. Never submit twice.
+    if (video) return this._waitVideo(p, { previousUsers, prompt, t0, timeoutMs })
 
     // Confirm the message actually left the composer; else click the send action.
     let sent = false
@@ -450,6 +471,145 @@ class MuseDriver {
     return this._serial(() => this._run(prompt, opts))
   }
 
+  /** Resume the last video in a specific Muse thread. Never resubmit a render. */
+  async waitVideo(chat, timeoutMs = 900000) {
+    return this._serial(async () => {
+      const target = new URL(chat)
+      if (target.origin !== 'https://muse.ai' || !/^(?:\/|\/thread\/[\w-]+\/?)$/.test(target.pathname)
+          || /^\/thread\/new\/?$/.test(target.pathname) || target.username || target.password) {
+        throw new Error('Expected a Muse threadUrl.')
+      }
+      const p = await this.requirePage()
+      if (new URL(p.url()).pathname !== target.pathname || new URL(p.url()).origin !== target.origin) {
+        await this._openChat(target.origin + target.pathname, { waitForEditor: false })
+      }
+      if (new URL(p.url()).origin !== target.origin || new URL(p.url()).pathname !== target.pathname) {
+        throw new Error('Could not verify the selected Muse thread.')
+      }
+      const users = p.locator(SELECTORS.user)
+      await users.last().waitFor({ state: 'visible', timeout: 10000 })
+      const prompt = await users.last().evaluate(el => {
+        const paragraphs = [...el.querySelectorAll('p')].filter(e => e.getClientRects().length)
+        const text = paragraphs.length ? paragraphs.map(e => e.innerText).join(' ') : el.innerText
+        return text.replace(/^(You:|User message:)\s*/i, '').trim()
+      })
+      if (!isVideoRequest(prompt) && !isVideoLinkRetry(prompt)) throw new Error('Latest message is not a recognized video request.')
+      return this._waitVideo(p, { previousUsers: await users.count() - 1, prompt, t0: Date.now(), timeoutMs })
+    })
+  }
+
+  _rememberVideoAction(key) {
+    this._continuedVideos.add(key)
+    if (this._continuedVideos.size > 200) this._continuedVideos.delete(this._continuedVideos.values().next().value)
+  }
+
+  // Called inside the serialized video watcher. Never clear a draft, navigate,
+  // submit a second render or retry a send with an unknown result.
+  async _recoverVideoLink(p, check, key) {
+    const editor = p.locator(SELECTORS.editor).first()
+    if (this._continuedVideos.has(key) || !await editor.isEditable({ timeout: 1500 })
+        || (await this.composerText()).trim() || await p.locator(SELECTORS.fileInput).evaluateAll(
+          inputs => inputs.some(el => el.files?.length))) return false
+    await editor.click({ timeout: 1500 })
+    const stillInterrupted = async () => (await p.evaluate(inspectVideo, { ...check, readOnly: true })).canRetryLink === true
+    if (!await stillInterrupted() || (await this.composerText()).trim()) return false
+    this._rememberVideoAction(key)
+    await p.keyboard.insertText(VIDEO_LINK_RETRY)
+    if ((await this.composerText()).trim() !== VIDEO_LINK_RETRY || !await stillInterrupted()
+        || !await editor.evaluate(el => el.contains(document.activeElement))) return false
+    await p.keyboard.press('Enter')
+    return true
+  }
+
+  async _waitVideo(p, { previousUsers, prompt, t0, timeoutMs }) {
+    const deadline = t0 + timeoutMs
+    const linkRetry = isVideoLinkRetry(prompt)
+    const allowGeneration = isVideoRequest(prompt)
+    const allowLink = (allowGeneration || linkRetry) && requestsVideoLink(prompt)
+    let expanded = false
+    let cardSince = 0
+    let interruptedSince = 0
+    let threadUrl = p.url()
+    let thread = new URL(threadUrl).pathname
+    let key = thread + ':' + previousUsers
+    let continued = this._continuedVideos.has(key)
+    let generationApproved = this._continuedVideos.has(key + ':generation')
+    let state = { videoStatus: 'pending' }
+    while (Date.now() < deadline) {
+      // Muse assigns a permanent URL only after a /thread/new prompt is sent.
+      if (thread === '/thread/new') {
+        const url = new URL(p.url())
+        if (url.pathname === '/thread/new' && url.origin === 'https://muse.ai') {
+          await sleep(300)
+          continue
+        }
+        if (url.origin !== 'https://muse.ai' || !/^\/thread\/[\w-]+\/?$/.test(url.pathname)) {
+          state = { videoStatus: 'thread_changed', error: 'Could not verify the new Muse thread.' }
+          break
+        }
+        thread = url.pathname
+        threadUrl = url.href
+        key = thread + ':' + previousUsers
+        continued = this._continuedVideos.has(key)
+        generationApproved = this._continuedVideos.has(key + ':generation')
+      }
+      try {
+        const check = { selectors: SELECTORS, previousUsers, prompt, thread, continued, allowLink,
+          expanded, linkRetry, allowGeneration, generationApproved }
+        state = await p.evaluate(inspectVideo, check)
+        if (state.expanded) expanded = true
+        // Muse mounts the card, its controls and its preview in separate renders.
+        // Recheck briefly without taking any action on an incomplete card.
+        if (state.needsApproval) {
+          cardSince ||= Date.now()
+          if (Date.now() - cardSince < 3500 && deadline - Date.now() > 300) {
+            await sleep(250)
+            continue
+          }
+        } else cardSince = 0
+        if (state.canRetryLink && deadline - Date.now() > 5000) {
+          interruptedSince ||= Date.now()
+          if (Date.now() - interruptedSince < 1400) {
+            await sleep(500)
+            continue
+          }
+          if (await this._recoverVideoLink(p, check, key + ':retry')) {
+            const result = await this._waitVideo(p, { previousUsers: previousUsers + 1, prompt: VIDEO_LINK_RETRY, t0, timeoutMs })
+            return { ...result, linkRetry: true, generationApproved, continued: continued || result.continued }
+          }
+        } else interruptedSince = 0
+      } catch {
+        // A navigation during a click is ambiguous. Stop instead of repeating the action.
+        return { reply: '', messages: [], threadUrl, elapsedMs: Date.now() - t0, videoStatus: 'interrupted',
+          error: 'Muse page interrupted. Inspect the same thread before resubmitting.' }
+      }
+      if (state.clicked && state.stage === 'generation') {
+        generationApproved = true
+        this._rememberVideoAction(key + ':generation')
+      } else if (state.clicked) {
+        continued = true
+        this._rememberVideoAction(key)
+      }
+      if (!['pending', 'confirming'].includes(state.videoStatus)) break
+      await sleep(Math.min(750, Math.max(0, deadline - Date.now())))
+    }
+    const pending = ['pending', 'confirming'].includes(state.videoStatus)
+    const messages = state.videoStatus === 'thread_changed' ? [] : await p.locator(SELECTORS.message).evaluateAll(
+      (els, selectors) => {
+        const last = els.findLastIndex(e => e.matches(selectors.user))
+        return els.slice(last + 1).filter(e => e.matches(selectors.assistant)).map(e => e.innerText.trim()).filter(Boolean)
+      }, SELECTORS,
+    ).catch(() => [])
+    return {
+      reply: messages.at(-1) || '', messages, threadUrl, elapsedMs: Date.now() - t0,
+      videoStatus: state.videoStatus, continued, generationApproved, linkRetry, ...(pending ? { timedOut: true } : {}),
+      ...(state.videoUrls ? { videoUrls: state.videoUrls } : {}),
+      ...(state.needsApproval ? { needsApproval: true } : {}),
+      ...(state.approvalReason ? { approvalReason: state.approvalReason } : {}),
+      ...(state.error ? { error: state.error } : {}),
+    }
+  }
+
   /**
    * Same as chat(), but streams incremental text.
    * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
@@ -504,7 +664,7 @@ class MuseDriver {
     return this._serial(() => this._openChat(target))
   }
 
-  async _openChat(target) {
+  async _openChat(target, { waitForEditor = true } = {}) {
     const p = await this.requirePage()
     if (target === null || target === undefined || target === '') {
       await this.gotoApp()
@@ -527,7 +687,8 @@ class MuseDriver {
       }
     }
     await sleep(1200)
-    await this.waitForComposer()
+    // During an approval Muse can replace the editor with an Allow/Deny card.
+    if (waitForEditor) await this.waitForComposer()
     return { ok: true, url: p.url() }
   }
 
